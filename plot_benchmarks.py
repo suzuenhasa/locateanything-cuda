@@ -30,12 +30,12 @@ labels = [
     "PyTorch BF16\n(RTX 2070, 8GB)",
     "PyTorch Patched\nWhole (RTX 3090)",
     "PyTorch Tiled 3x3\n(RTX 3090)",
-    "CUDA Whole-Page\nAR/Spec (RTX 2070)",
+    "CUDA Whole-Page\nVerified (RTX 2070)",
     "SGLang 1-Page\n(RTX 3090)",
-    "CUDA Batched 2x2\nWarm (RTX 2070)",
-    "CUDA Batched 1x4\nBands (RTX 2070)",
+    "CUDA 1x4 Bands\nWarm (RTX 2070)",
+    "CUDA Cont. Batch\nB=8 (RTX 2070)",
 ]
-vals = [23.0, 19.4, 10.1, 8.20, 6.1, 5.74, 5.28]
+vals = [23.0, 19.4, 10.1, 7.42, 6.1, 5.05, 3.49]
 colors = ["#f85149", "#6e7681", "#6e7681", "#58a6ff", "#d29922", "#3fb950", "#00e5ff"]
 y = np.arange(len(labels))
 bars = ax.barh(y, vals, color=colors, height=0.62, edgecolor="#30363d", linewidth=0.8)
@@ -52,7 +52,7 @@ for i, (b, v) in enumerate(zip(bars, vals)):
         ax.text(v + 0.4, b.get_y() + b.get_height()/2, "OOM! (7.66 GB > 8 GB)", va="center",
                 fontsize=9, fontweight="bold", color="#f85149")
     else:
-        tag = "  (4.76s page2!)" if i == 6 else ""
+        tag = "  (290 tok/s, 0 tiling!)" if i == 6 else ("  (4.57s page2!)" if i == 5 else "")
         ax.text(v + 0.35, b.get_y() + b.get_height()/2, f"{v:.2f}s{tag}", va="center",
                 fontsize=9, fontweight="bold", color="#e6edf3" if i >= 3 else "#8b949e")
 
@@ -93,9 +93,9 @@ ax.legend(lines1 + lines2, lbl1 + lbl2, loc="upper left", fontsize=8, facecolor=
 
 # --- Panel 3: Throughput & Hardware Roofline Utilization (RTX 2070) ---
 ax = axes[1, 0]
-modes = ["Single AR\n(slow)", "Batched\n1x4 Bands", "Batched\n2x2 Tiles", "Batched\n2x3 (6 Tiles)"]
-tps   = [99.9, 214.7, 249.8, 280.2]
-c3    = ["#58a6ff", "#00e5ff", "#3fb950", "#bc8cff"]
+modes = ["Single AR\n(slow)", "Whole Page\nverified-ocr", "Batched\n1x4 Bands", "Cont. Batch\nB=8 Pages"]
+tps   = [103.4, 115.1, 221.0, 290.1]
+c3    = ["#58a6ff", "#79c0ff", "#3fb950", "#00e5ff"]
 bars3 = ax.bar(np.arange(len(modes)), tps, color=c3, width=0.55, edgecolor="#30363d")
 ax.set_xticks(np.arange(len(modes)))
 ax.set_xticklabels(modes, fontsize=9.5)
@@ -107,11 +107,12 @@ for b, v in zip(bars3, tps):
     ax.text(b.get_x() + b.get_width()/2, v + 7, f"{v:.1f} tok/s", ha="center", fontsize=9.5, fontweight="bold")
 
 inset_txt = (
-    "RTX 2070 Hardware Bandwidth (448 GB/s peak):\n"
-    "  W4A8-dp4a Linear : 377.7 GB/s (84.3% peak)\n"
-    "  Q8_0-dp4a LMHead : 383.9 GB/s (85.7% peak)\n"
-    "  mmap Weight Load : 1.24 s (2.47 GB total)\n"
-    "  torch.compile    : 0.0 s (zero warmup!)"
+    "RTX 2070 Kernel Roofline (448 GB/s peak):\n"
+    "  W4A8-dp4a (M=1..4): 377.7 GB/s (84.3%)\n"
+    "  W4A16-WMMA (M=5+): 71.7 dB FP16 TC\n"
+    "  Q8_0-dp4a LMHead : 383.9 GB/s (85.7%)\n"
+    "  GQA-8:1 Shared KV: 8x less KV DRAM\n"
+    "  mmap Load / Warmup: 1.00 s / 0.0 s"
 )
 ax.text(0.03, 0.94, inset_txt, transform=ax.transAxes, va="top", ha="left",
         fontsize=8.3, family="monospace", color="#e6edf3",
@@ -137,10 +138,10 @@ card = (
     "    Stock fast : 'INT book based on my experience both both...'\n"
     "    Ours (1x4) : 'This book is based on my experience both as\n"
     "                  English language teacher and editor.' (35 boxes)\n"
-    "• Full locateanything3b Feature Parity Built In:\n"
+    "• Full locateanything3b Feature Parity + Continuous Batch:\n"
     "    ✓ Zero-O(N²) ViT  ✓ Logits slice  ✓ Vision query cache\n"
-    "    ✓ Batched tiles + IoU dedupe  ✓ Resident --bench / --serve\n"
-    "    ✓ Native libjpeg/libpng I/O & annotated PNG drawing"
+    "    ✓ Batched 1x4/2x2 tiles + IoU dedupe  ✓ Resident --serve\n"
+    "    ✓ Continuous multi-page batching (3.49 s/page @ B=8!)"
 )
 ax.text(0.03, 0.96, card, transform=ax.transAxes, va="top", ha="left",
         fontsize=8.8, family="monospace", color="#e6edf3",

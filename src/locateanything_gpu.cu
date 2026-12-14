@@ -782,6 +782,129 @@ BatchTileResult run_batched_tiles(moonvit::MoonVitEngine& vit,
 }
 
 // =========================================================================
+// True Continuous Multi-Page Batch Scheduler (--bench <dir> --batch-pages N)
+// Decodes up to `batch_pages` whole pages simultaneously in ONE W4A16-WMMA
+// CUDA-Graph forward pass, immediately emitting finished pages & slotting
+// queued pages into freed KV slices (zero idle slots, zero mid-line cuts!)
+// =========================================================================
+void run_continuous_batch_pages(moonvit::MoonVitEngine& vit,
+                                qwen2::Qwen2Engine& llm,
+                                const Qwen2Tokenizer& tok,
+                                const std::vector<std::string>& queue_paths,
+                                const std::string& prompt,
+                                int batch_pages,
+                                int max_patches,
+                                int max_new_tokens,
+                                bool as_json) {
+    int B_max = std::min(std::max(batch_pages, 1), std::min((int)queue_paths.size(), qwen2::MAX_SMALL_M));
+    int slice_cap = llm.max_seq / B_max;
+
+    struct Slot {
+        bool active = false;
+        int  req_idx = -1;
+        int  slot_base = 0;
+        int  kv_len = 0;
+        int  next_tok = 0;
+        std::vector<int> gen_ids;
+        Clock::time_point t_start;
+    };
+    std::vector<Slot> slots(B_max);
+    for (int s = 0; s < B_max; ++s) slots[s].slot_base = s * slice_cap;
+
+    size_t next_req = 0;
+    size_t finished = 0;
+    double tot_vis_ms = 0, tot_pf_ms = 0, tot_dec_ms = 0;
+    int tot_tokens = 0, tot_steps = 0;
+    auto t_wall = Clock::now();
+
+    auto fill_empty_slots = [&]() {
+        for (int s = 0; s < B_max && next_req < queue_paths.size(); ++s) {
+            if (slots[s].active) continue;
+            int ri = (int)next_req++;
+            ImageRGB img = imgio::load_image(queue_paths[ri]);
+            auto pf = imgio::preprocess_locateanything(img, max_patches);
+
+            auto tv = Clock::now();
+            vit.encode(pf.patches.data(), pf.grid_h, pf.grid_w);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            tot_vis_ms += elapsed_ms(tv);
+
+            auto pids = tok.build_chat_prompt(prompt, pf.num_img_tokens);
+            if ((int)pids.size() + 64 >= slice_cap) {
+                throw std::runtime_error("Page prompt exceeds continuous-batch KV slice capacity; reduce --batch-pages or --max-patches");
+            }
+
+            auto tp = Clock::now();
+            qwen2::LogitRowSummary s0;
+            llm.prefill_slice(pids, slots[s].slot_base, vit.d_vis_out, TID::IMG_CONTEXT, &s0);
+            tot_pf_ms += elapsed_ms(tp);
+
+            slots[s].active   = true;
+            slots[s].req_idx  = ri;
+            slots[s].kv_len   = (int)pids.size();
+            slots[s].next_tok = s0.argmax_id;
+            slots[s].gen_ids.clear();
+            slots[s].gen_ids.push_back(s0.argmax_id);
+            slots[s].t_start  = Clock::now();
+        }
+    };
+
+    qwen2::LogitRowSummary summaries[qwen2::MAX_SMALL_M];
+    fill_empty_slots();
+
+    while (finished < queue_paths.size()) {
+        std::vector<int> active_s, in_toks, in_pos, in_bases, in_kvlens;
+        for (int s = 0; s < B_max; ++s) {
+            if (!slots[s].active) continue;
+            active_s.push_back(s);
+            in_toks.push_back(slots[s].next_tok);
+            in_pos.push_back(slots[s].kv_len);
+            in_bases.push_back(slots[s].slot_base);
+            in_kvlens.push_back(slots[s].kv_len);
+        }
+        if (active_s.empty()) break;
+
+        auto td = Clock::now();
+        llm.decode_batch_step(in_toks, in_pos, in_bases, in_kvlens, summaries);
+        tot_dec_ms += elapsed_ms(td);
+        tot_steps++;
+
+        bool any_retired = false;
+        for (size_t k = 0; k < active_s.size(); ++k) {
+            int s = active_s[k];
+            slots[s].kv_len += 1;
+            int nt = summaries[k].argmax_id;
+            slots[s].next_tok = nt;
+            slots[s].gen_ids.push_back(nt);
+
+            bool is_done = (nt == TID::IM_END) ||
+                           ((int)slots[s].gen_ids.size() >= max_new_tokens) ||
+                           (slots[s].kv_len + 2 >= slice_cap);
+            if (is_done) {
+                std::string txt = tok.decode(slots[s].gen_ids, false);
+                auto boxes = parse_detections(txt);
+                tot_tokens += (int)slots[s].gen_ids.size();
+                if (as_json) {
+                    printf("{\"image\": \"%s\", \"tokens\": %zu, \"boxes\": %zu}\n",
+                           queue_paths[slots[s].req_idx].c_str(), slots[s].gen_ids.size(), boxes.size());
+                }
+                slots[s].active = false;
+                finished++;
+                any_retired = true;
+            }
+        }
+        if (any_retired) fill_empty_slots();
+    }
+
+    double wall_s = elapsed_ms(t_wall) / 1000.0;
+    double agg_tps = tot_tokens / std::max(tot_dec_ms / 1000.0, 1e-6);
+    fprintf(stderr, "[continuous-batch B=%d] %zu pages completed in %.2f s (%.2f s/page!) | "
+                    "tok=%d steps=%d (%.1f agg tok/s) | vis=%.1fms pf=%.1fms dec=%.1fms\n",
+            B_max, queue_paths.size(), wall_s, wall_s / std::max<size_t>(1, queue_paths.size()),
+            tot_tokens, tot_steps, agg_tps, tot_vis_ms, tot_pf_ms, tot_dec_ms);
+}
+
+// =========================================================================
 // Verification Mode
 // =========================================================================
 int run_verify(moonvit::MoonVitEngine& vit, const Qwen2Tokenizer& tok, const std::string& data_dir) {
@@ -879,6 +1002,7 @@ void print_usage(const char* prog) {
            "  --tokenizer <path>     Path to tokenizer.labin\n"
            "  --image <path>         Input JPEG/PNG image\n"
            "  --bench <dir>          Resident directory benchmark (like serve.py --bench)\n"
+           "  --batch-pages <int>    Continuous multi-page batching in --bench (e.g. 4 or 8 concurrent pages!)\n"
            "  --rounds <int>         Passes over --bench directory (default: 1)\n"
            "  --serve                Resident JSONL stdin/stdout server (each line: path\\ttask\\tquery)\n"
            "  --task <name>          ocr|detect|ground|ground-multi|point|gui|gui-point|text-ground\n"
@@ -910,7 +1034,7 @@ int main(int argc, char** argv) {
     int tile_c = 1, tile_r = 1, auto_tiles = 0;
     int overlap_px = 48;
     float iou_thr = 0.55f;
-    int bench_rounds = 1;
+    int bench_rounds = 1, batch_pages = 1;
     bool as_json = false, do_verify = false, do_serve = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -924,6 +1048,7 @@ int main(int argc, char** argv) {
         else if (a == "--data-dir") data_dir = need("--data-dir");
         else if (a == "--image") image_path = need("--image");
         else if (a == "--bench") bench_dir = need("--bench");
+        else if (a == "--batch-pages") batch_pages = std::stoi(need("--batch-pages"));
         else if (a == "--rounds") bench_rounds = std::stoi(need("--rounds"));
         else if (a == "--serve") do_serve = true;
         else if (a == "--task") task = need("--task");
@@ -960,7 +1085,7 @@ int main(int argc, char** argv) {
     moonvit::MoonVitEngine vit;
     qwen2::Qwen2Engine llm;
     vit.init(cublas);
-    llm.init(cublas, 12288);
+    llm.init(cublas, 16384);
     load_all_weights(weights_path, vit, llm);
 
     if (do_verify) {
@@ -1112,6 +1237,16 @@ int main(int argc, char** argv) {
             if (ext == ".jpg" || ext == ".jpeg" || ext == ".png") files.push_back(entry.path().string());
         }
         std::sort(files.begin(), files.end());
+        if (batch_pages > 1) {
+            std::vector<std::string> all_q;
+            for (int rd = 0; rd < bench_rounds; ++rd)
+                for (const auto& f : files) all_q.push_back(f);
+            std::string prompt = build_task_prompt(task, query, custom_prompt);
+            run_continuous_batch_pages(vit, llm, tok, all_q, prompt, batch_pages,
+                                       max_patches, gcfg.max_new_tokens, as_json);
+            cublasDestroy(cublas);
+            return 0;
+        }
         auto tb = Clock::now();
         for (int rd = 0; rd < bench_rounds; ++rd) {
             fprintf(stderr, "=== BENCH ROUND %d (%zu images) ===\n", rd, files.size());
