@@ -1,0 +1,15 @@
+# Compiled binary
+locateanything_gpu
+*.o
+
+# Model weights, safetensors & quantized binaries
+weights/
+*.safetensors
+*.labin
+*.bin
+
+# Verification / scratch / generated test outputs
+data/
+out_*.png
+__pycache__/
+*.pyc
